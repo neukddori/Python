@@ -14,6 +14,16 @@
   LEVELS.forEach((l, i) => { l.index = i; BY_ID[l.id] = l; });
 
   /* 🏆 도전 미션 10종 — 90 스테이지와 똑같은 실행·채점·힌트를 그대로 씁니다. */
+  /* 채점에 쓰는 파이썬 실행기는 앱을 켜는 순간의 것을 잡아 둡니다.
+     (콘솔에서 하필 window.PyLite.run 을 바꿔치기해도 채점이 속지 않게) */
+  const RUN_PYTHON = (function () {
+    const P = window.PyLite;
+    if (P && typeof P.run === 'function') return P.run.bind(P);
+    return function () {
+      return { ok: false, error: { message: '파이썬 실행기를 찾지 못했어요.' }, output: [], turtle: { cmds: [], report: null }, features: [] };
+    };
+  })();
+
   const CHALLENGES = window.CHALLENGES || [];
   CHALLENGES.forEach((c, i) => { c.index = i; c.mission = true; c.kind = 'mission'; BY_ID[c.id] = c; });
 
@@ -385,6 +395,220 @@
   const hintList = $('#hint-list');
   const outputCount = $('#output-count');
 
+  /* ============================================================
+     🔒 입력 방어 (2026-12-15 강화)
+     - 붙여넣기 · 끌어다 놓기 · 개발자 도구로 코드를 통째로 넣는 것을 막습니다.
+     - 정상 동작(스테이지 이동·초기화·한글 IME·문장 만들기·도전 미션)은
+       안쪽 통로인 setEditorValue() 로만 값을 넣어서 방해받지 않습니다.
+     ============================================================ */
+
+  const PASTE_TOAST = '직접 손으로 입력해 보세요! ⌨️';
+  const COPY_TOAST = '복사는 안 돼요! 직접 타이핑해 보세요 ⌨️';
+  const DEVTOOLS_TOAST = '개발자 도구는 막혀 있어요! 코드는 손으로 ⌨️';
+  const MENU_TOAST = '오른쪽 클릭은 안 돼요! 코드는 손으로 ⌨️';
+
+  let toastTimer = null;
+
+  function showTypeToast(message) {
+    const toast = $('#no-paste-toast');
+    if (!toast) return;
+    const msg = $('.toast-msg', toast);
+    if (msg && message) msg.textContent = message;
+    toast.classList.add('is-show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast.classList.remove('is-show');
+      toastTimer = null;
+    }, 2400);
+  }
+
+  /* 브라우저가 주는 진짜 value 접근자 — 우리가 직접 부를 때만 씁니다. */
+  const NATIVE_VALUE = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+
+  /* 에디터별 '마지막 정상 값' — 이 클로저 안에만 있어서 콘솔에서 꺼낼 수 없습니다. */
+  const guardStates = new WeakMap();
+
+  /* 앱 안에서 코드를 넣는 유일한 통로:
+     스테이지 이동 · 초기화 · 자유 코딩 예제 · 빈칸 지우기 · Tab/Enter 자동 들여쓰기 */
+  function setEditorValue(ta, value) {
+    if (!ta) return;
+    const text = (value === undefined || value === null) ? '' : String(value);
+    try {
+      NATIVE_VALUE.set.call(ta, text);
+    } catch (err) {
+      return;
+    }
+    const st = guardStates.get(ta);
+    if (st) st.lastValid = NATIVE_VALUE.get.call(ta);
+  }
+
+  /* 앞·뒤에서 겹치는 부분을 빼고 '몇 글자가 늘고 줄었는지'만 셉니다. */
+  function diffParts(prev, cur) {
+    const a = (prev === undefined || prev === null) ? '' : String(prev);
+    const b = (cur === undefined || cur === null) ? '' : String(cur);
+    let p = 0;
+    const max = Math.min(a.length, b.length);
+    while (p < max && a.charAt(p) === b.charAt(p)) p++;
+    let s = 0;
+    while (s < (a.length - p) && s < (b.length - p) &&
+           a.charAt(a.length - 1 - s) === b.charAt(b.length - 1 - s)) s++;
+    return { added: b.length - p - s, removed: a.length - p - s, before: a };
+  }
+
+  /* 마지막 정상 값으로 되돌리고 안내 토스트를 띄웁니다. */
+  function revertEditor(ta, st) {
+    if (NATIVE_VALUE.get.call(ta) === st.lastValid) return;
+    const selStart = ta.selectionStart;
+    const selEnd = ta.selectionEnd;
+    NATIVE_VALUE.set.call(ta, st.lastValid);
+    try {
+      ta.setSelectionRange(Math.min(selStart, st.lastValid.length), Math.min(selEnd, st.lastValid.length));
+    } catch (err) { /* ignore */ }
+    /* 줄번호·저장된 코드도 되돌린 값으로 맞춥니다. */
+    try { ta.dispatchEvent(new Event('input')); } catch (err) { /* ignore */ }
+    showTypeToast(PASTE_TOAST);
+  }
+
+  function installEditorGuard(ta) {
+    if (!ta || guardStates.has(ta)) return;
+    const st = { lastValid: NATIVE_VALUE.get.call(ta) || '', composing: false, timer: 0 };
+    guardStates.set(ta, st);
+
+    /* ① 콘솔에서 editor.value = '...' 로 넣기 → 값이 바뀌지 않게 막습니다.
+       configurable:false 라서 지우거나 다시 정의할 수도 없어요. */
+    try {
+      Object.defineProperty(ta, 'value', {
+        configurable: false,
+        enumerable: false,
+        get: function () { return NATIVE_VALUE.get.call(ta); },
+        set: function () {
+          revertEditor(ta, st);
+          showTypeToast(PASTE_TOAST);
+        }
+      });
+    } catch (err) { /* 아주 오래된 브라우저는 아래 감시가 대신 잡습니다 */ }
+
+    /* ② 한글 IME 조합 중에는 절대 건드리지 않습니다. */
+    ta.addEventListener('compositionstart', function () { st.composing = true; }, true);
+    ta.addEventListener('compositionupdate', function () {
+      st.composing = true;
+      st.lastValid = NATIVE_VALUE.get.call(ta);
+    }, true);
+    ta.addEventListener('compositionend', function () {
+      st.composing = false;
+      st.lastValid = NATIVE_VALUE.get.call(ta);
+    }, true);
+
+    /* ③ 입력 직후: 한 번에 4글자 이상 늘거나, 거의 전체가 바뀌면 되돌립니다.
+       (한 글자 타이핑·엔터·들여쓰기·백스페이스 삭제는 그대로 통과) */
+    ta.addEventListener('input', function (e) {
+      const cur = NATIVE_VALUE.get.call(ta);
+      if (cur === st.lastValid) return;
+      const type = (e && e.inputType) || '';
+      if (st.composing || (e && e.isComposing) || type.indexOf('Composition') === 0) {
+        st.lastValid = cur;
+        return;
+      }
+      if (type === 'historyUndo' || type === 'historyRedo') {
+        st.lastValid = cur;
+        return;
+      }
+      const d = diffParts(st.lastValid, cur);
+      const wholeSwap = d.added >= 2 && d.removed >= 8 &&
+        d.removed >= Math.floor(d.before.length * 0.6);
+      if (d.added >= 4 || wholeSwap) {
+        revertEditor(ta, st);
+        return;
+      }
+      st.lastValid = cur;
+    }, true);
+
+    /* ④ 150ms 감시: input 이벤트 없이 값이 바뀌었다면(콘솔·스크립트 대입) 즉시 되돌립니다. */
+    st.timer = setInterval(function () {
+      if (st.composing) {
+        st.lastValid = NATIVE_VALUE.get.call(ta);
+        return;
+      }
+      if (NATIVE_VALUE.get.call(ta) !== st.lastValid) revertEditor(ta, st);
+    }, 150);
+  }
+
+  /* 에디터 안에서 복사·잘라내기 막기 */
+  function guardCopyCut(ta) {
+    if (!ta) return;
+    const block = function (msg) {
+      return function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        showTypeToast(msg);
+      };
+    };
+    ta.addEventListener('copy', block(COPY_TOAST), true);
+    ta.addEventListener('cut', block(COPY_TOAST), true);
+    ta.addEventListener('keydown', function (e) {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const k = (e.key || '').toLowerCase();
+      if (k === 'c' || k === 'x') {
+        e.preventDefault();
+        e.stopPropagation();
+        showTypeToast(COPY_TOAST);
+      }
+    }, true);
+  }
+
+  /* 페이지 전체 방어 — window 캡처 단계라서 textarea 쪽 리스너를 지워도 그대로 막힙니다. */
+  (function guardWholePage() {
+    const stop = function (msg) {
+      return function (e) {
+        if (!e) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+        showTypeToast(msg);
+      };
+    };
+    const blockPaste = stop(PASTE_TOAST);
+    const blockCopy = stop(COPY_TOAST);
+    const blockDev = stop(DEVTOOLS_TOAST);
+    const blockMenu = stop(MENU_TOAST);
+
+    /* 붙여넣기 · 끌어다 놓기 */
+    window.addEventListener('paste', blockPaste, true);
+    window.addEventListener('drop', blockPaste, true);
+    window.addEventListener('dragover', function (e) { e.preventDefault(); }, true);
+    window.addEventListener('beforeinput', function (e) {
+      const type = (e && e.inputType) || '';
+      if (type === 'insertFromPaste' || type === 'insertFromPasteAsQuotation' ||
+          type === 'insertFromDrop' || type === 'insertFromYank') {
+        blockPaste(e);
+      } else if (type === 'deleteByCut' || type === 'deleteByDrag') {
+        blockCopy(e);
+      }
+    }, true);
+
+    /* 개발자 도구 · 소스 보기 · 붙여넣기 단축키 */
+    window.addEventListener('keydown', function (e) {
+      const k = (e.key || '').toLowerCase();
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (e.key === 'F12' ||
+          (ctrl && e.shiftKey && (k === 'i' || k === 'j' || k === 'c' || k === 'k')) ||
+          (ctrl && e.altKey && (k === 'i' || k === 'j' || k === 'c')) ||
+          (ctrl && !e.shiftKey && !e.altKey && k === 'u')) {
+        blockDev(e);
+        return;
+      }
+      if (e.shiftKey && !ctrl && k === 'insert') { blockPaste(e); return; }
+      if (!ctrl || e.altKey) return;
+      if (k === 'v' || (e.shiftKey && k === 'insert')) blockPaste(e);
+    }, true);
+
+    /* 오른쪽 클릭 메뉴(검사·붙여넣기) */
+    window.addEventListener('contextmenu', blockMenu, true);
+  })();
+
+  installEditorGuard(editor);
+  guardCopyCut(editor);
+
   function openStage(id) {
     const lv = BY_ID[id];
     if (!lv) return;
@@ -423,7 +647,7 @@
       $('#stage-inputs').value = '';
     }
 
-    editor.value = state.code[id] !== undefined ? state.code[id] : lv.starter;
+    setEditorValue(editor, state.code[id] !== undefined ? state.code[id] : lv.starter);
     updateGutter(editor, gutter);
     setFeedback(state.cleared[id]
       ? (lv.kind === 'sentence'
@@ -479,7 +703,7 @@
         e.preventDefault();
         const start = ta.selectionStart;
         const end = ta.selectionEnd;
-        ta.value = ta.value.slice(0, start) + '    ' + ta.value.slice(end);
+        setEditorValue(ta, ta.value.slice(0, start) + '    ' + ta.value.slice(end));
         ta.selectionStart = ta.selectionEnd = start + 4;
         updateGutter(ta, g);
         if (onInput) onInput(ta.value);
@@ -492,7 +716,7 @@
         if (indent || extra) {
           e.preventDefault();
           const insert = '\n' + indent + extra;
-          ta.value = ta.value.slice(0, start) + insert + ta.value.slice(ta.selectionEnd);
+          setEditorValue(ta, ta.value.slice(0, start) + insert + ta.value.slice(ta.selectionEnd));
           ta.selectionStart = ta.selectionEnd = start + insert.length;
           updateGutter(ta, g);
           if (onInput) onInput(ta.value);
@@ -557,7 +781,7 @@
   $('#btn-reset-code').addEventListener('click', () => {
     const lv = BY_ID[state.current];
     if (!lv) return;
-    editor.value = lv.starter;
+    setEditorValue(editor, lv.starter);
     updateGutter(editor, gutter);
     state.code[lv.id] = lv.starter;
     save();
@@ -979,7 +1203,7 @@
 
     let result;
     try {
-      result = window.PyLite.run(code, { inputs: inputs.slice() });
+      result = RUN_PYTHON(code, { inputs: inputs.slice() });
     } catch (e) {
       result = { ok: false, error: { message: '실행 중 문제가 생겼어요: ' + e.message }, output: [], turtle: { cmds: [], report: null }, features: [] };
     }
@@ -1314,6 +1538,10 @@
   const freeFeedback = $('#free-feedback');
   const freeOutputCount = $('#free-output-count');
 
+  /* 자유 코딩 놀이터 에디터에도 같은 방어를 검니다. */
+  installEditorGuard(freeEditor);
+  guardCopyCut(freeEditor);
+
   function setFreeFeedback(text, cls) {
     freeFeedback.className = 'feedback' + (cls ? ' ' + cls : '');
     freeFeedback.textContent = text;
@@ -1333,7 +1561,7 @@
     if (state.freeCode === null) {
       state.freeCode = FREE_DEFAULT;
     }
-    freeEditor.value = state.freeCode;
+    setEditorValue(freeEditor, state.freeCode);
     updateGutter(freeEditor, freeGutter);
     fillBasics($('#free-basics'), 'basics--free');
     if (!freeConsole.textContent.trim()) {
@@ -1354,7 +1582,7 @@
 
     let result;
     try {
-      result = window.PyLite.run(code, { inputs: [] });
+      result = RUN_PYTHON(code, { inputs: [] });
     } catch (e) {
       result = { ok: false, error: { message: '실행 중 문제가 생겼어요: ' + e.message }, output: [], turtle: { cmds: [], report: null }, features: [] };
     }
@@ -1395,62 +1623,9 @@
   }, () => runFree());
 
   /* ---------------- ⌨️ 복사 · 붙여넣기 방지 ---------------- */
-  /* 학생들이 코드를 통째로 붙여 넣지 않고 직접 타이핑하게 합니다.
+  /* 붙여넣기·끌어다 놓기·개발자 도구 방어는 위쪽 "🔒 입력 방어"에서 한 번에 걸어 둡니다.
+     여기에는 힌트 창·읽기 전용 영역의 복사 방어가 남아 있습니다.
      문제 설명 · 힌트 · 정답 예시 영역은 드래그 선택·복사도 되지 않습니다. */
-
-  const PASTE_TOAST = '직접 손으로 입력해 보세요! ⌨️';
-  const COPY_TOAST = '복사는 안 돼요! 직접 타이핑해 보세요 ⌨️';
-  let toastTimer = null;
-
-  function showTypeToast(message) {
-    const toast = $('#no-paste-toast');
-    if (!toast) return;
-    const msg = $('.toast-msg', toast);
-    if (msg && message) msg.textContent = message;
-    toast.classList.add('is-show');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      toast.classList.remove('is-show');
-      toastTimer = null;
-    }, 2400);
-  }
-
-  function guardEditor(ta) {
-    if (!ta) return;
-    const block = (msg) => (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      showTypeToast(msg);
-    };
-    ta.addEventListener('paste', block(PASTE_TOAST));
-    ta.addEventListener('drop', block(PASTE_TOAST));
-    ta.addEventListener('copy', block(COPY_TOAST));
-    ta.addEventListener('cut', block(COPY_TOAST));
-    ta.addEventListener('dragover', (e) => { e.preventDefault(); });
-    ta.addEventListener('beforeinput', (e) => {
-      const type = (e && e.inputType) || '';
-      if (type.indexOf('Paste') >= 0 || type.indexOf('Drop') >= 0 || type === 'insertFromYank') {
-        e.preventDefault();
-        showTypeToast(PASTE_TOAST);
-      } else if (type.indexOf('Cut') >= 0) {
-        e.preventDefault();
-        showTypeToast(COPY_TOAST);
-      }
-    });
-    ta.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      showTypeToast(PASTE_TOAST);
-    });
-    ta.addEventListener('keydown', (e) => {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
-      const k = (e.key || '').toLowerCase();
-      if (k === 'v' || k === 'insert') { e.preventDefault(); showTypeToast(PASTE_TOAST); }
-      else if (k === 'c' || k === 'x') { e.preventDefault(); showTypeToast(COPY_TOAST); }
-    }, true);
-  }
-
-  guardEditor(editor);
-  guardEditor(freeEditor);
 
   /* 힌트 창(1·2·3단계 텍스트·코드 블록): 드래그 선택·복사·잘라내기·오른쪽 클릭·끌어가기를
      모두 막습니다. user-select:none 이 안 먹는 브라우저(iOS 사파리 등)에서도
@@ -1563,7 +1738,7 @@
       btn.type = 'button';
       btn.addEventListener('click', () => {
         Sfx.click();
-        freeEditor.value = ex.code;
+        setEditorValue(freeEditor, ex.code);
         state.freeCode = ex.code;
         save();
         updateGutter(freeEditor, freeGutter);
@@ -1577,7 +1752,7 @@
   $('#btn-free-run').addEventListener('click', () => { Sfx.click(); runFree(); });
   $('#btn-free-clear').addEventListener('click', () => {
     Sfx.click();
-    freeEditor.value = '';
+    setEditorValue(freeEditor, '');
     state.freeCode = '';
     save();
     updateGutter(freeEditor, freeGutter);
@@ -1695,13 +1870,13 @@
     openSentences();
   }
 
-  /* expose for testing / debugging */
+  /* 테스트·디버깅용 바깥 창구 — 코드를 에디터에 넣는 통로(setCode)는 일부러 빼두었습니다.
+     state 는 복사본으로만 보여 줍니다. */
   window.PQ = {
     levels: LEVELS,
     challenges: CHALLENGES,
     sentences: SENTENCES,
     byId: BY_ID,
-    state: state,
     openStage: openStage,
     openFree: openFree,
     openChallenges: openChallenges,
@@ -1711,15 +1886,19 @@
     runCurrent: runCurrent,
     runFree: runFree,
     showTypeToast: showTypeToast,
-    setCode(id, code) {
-      state.code[id] = code;
-      if (state.current === id) { editor.value = code; updateGutter(editor, gutter); }
-    },
-    checkLevel: checkLevel,
-    runLevel(id) {
-      const lv = BY_ID[id];
-      const inputs = (lv.inputs || []).slice();
-      return window.PyLite.run(state.code[id] || lv.answer, { inputs: inputs });
-    }
+    checkLevel: checkLevel
   };
+  Object.defineProperty(window.PQ, 'state', {
+    enumerable: true,
+    get: function () {
+      return {
+        cleared: Object.assign({}, state.cleared),
+        coins: state.coins,
+        sound: state.sound,
+        current: state.current,
+        code: Object.assign({}, state.code),
+        freeCode: state.freeCode
+      };
+    }
+  });
 })();
