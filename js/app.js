@@ -533,6 +533,19 @@
     }, 150);
   }
 
+  /* 실행 직전 검사: 마지막 정상 값과 다르면 되돌리고 실행하지 않습니다.
+     (감시 주기 150ms 사이에 콘솔로 값을 넣고 바로 실행하는 것까지 막아 줍니다) */
+  function safeEditorValue(ta) {
+    if (!ta) return '';
+    const st = guardStates.get(ta);
+    const current = NATIVE_VALUE.get.call(ta);
+    if (st && current !== st.lastValid) {
+      revertEditor(ta, st);
+      return null;
+    }
+    return current;
+  }
+
   /* 에디터 안에서 복사·잘라내기 막기 */
   function guardCopyCut(ta) {
     if (!ta) return;
@@ -1191,7 +1204,8 @@
     if (!lv) return;
     // 다시 실행하면 직전에 예약된 완료 팝업은 취소합니다.
     cancelClearPopup();
-    const code = editor.value;
+    const code = safeEditorValue(editor);
+    if (code === null) return;   // 콘솔·스크립트로 넣은 값 → 되돌리고 실행 안 함
     state.code[lv.id] = code;
     const inputEl = $('#stage-inputs');
     if (lv.inputs && lv.inputs.length) state.inputs[lv.id] = inputEl.value;
@@ -1573,7 +1587,8 @@
   }
 
   function runFree() {
-    const code = freeEditor.value;
+    const code = safeEditorValue(freeEditor);
+    if (code === null) return;   // 콘솔·스크립트로 넣은 값 → 되돌리고 실행 안 함
     state.freeCode = code;
     save();
 
